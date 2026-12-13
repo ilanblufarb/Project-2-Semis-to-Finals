@@ -1,0 +1,278 @@
+---
+title: semis to finals
+output: pdf_document
+---
+
+LOAD DATA AND CLEANING
+```{r}
+library(lme4)
+library(lmerTest)
+
+# 1. Load dataset
+df <- read.csv("World_Climbing_2025_2026_dataset.csv", check.names = FALSE, stringsAsFactors = FALSE)
+
+# 2. Clean Round names and filter out Qualification completely
+r_low <- tolower(trimws(df$Round))
+df$Round_Clean <- ifelse(grepl("semi", r_low), "Semi-final",
+                  ifelse(grepl("final", r_low), "Final", "Qualification"))
+
+df <- df[df$Round_Clean %in% c("Semi-final", "Final"), ]
+```
+
+PROCESS DATA FOR MODELING
+```{r}
+# 3. Extract existing Total Score directly and clean identifiers
+df$Score <- as.numeric(df[["Total Score"]])
+df$Gender_Clean <- ifelse(grepl("^(w|f)", tolower(trimws(df$Gender))), "Women", "Men")
+df$Athlete <- trimws(df[["Athlete Name"]])
+df$Comp_Event <- paste(trimws(df[["Event Type"]]), trimws(df$Location), df$Gender_Clean, sep = "_")
+
+# 4. Merge Semi-final and Final scores for finalists (only Semi-final and Final exist in df)
+semi_df <- df[df$Round_Clean == "Semi-final", c("Comp_Event", "Athlete", "Gender_Clean", "Score")]
+names(semi_df)[4] <- "Semi_Score"
+
+final_df <- df[df$Round_Clean == "Final", c("Comp_Event", "Athlete", "Score")]
+names(final_df)[3] <- "Final_Score"
+
+finalists <- merge(final_df, semi_df, by = c("Comp_Event", "Athlete"))
+finalists$Athlete <- factor(finalists$Athlete)
+finalists$Comp_Event <- factor(finalists$Comp_Event)
+```
+
+LMM MODELING
+```{r}
+# 5. Fit Mixed-Effects Model
+model_score <- lmer(
+  Final_Score ~ Semi_Score + Comp_Event + (1 | Athlete),
+  data = finalists,
+  REML = FALSE
+)
+
+# 6. Display model output
+summary(model_score)
+```
+
+QQ PLOT AND RESIDUALS
+```{r}
+# Extract fitted values (conditional on random effects) and standardized residuals
+fitted_vals <- fitted(model_score)
+std_resids <- resid(model_score, scaled = TRUE)
+
+# 5. Plot 2-Panel Residual Diagnostics directly in R
+par(mfrow = c(1, 2), mar = c(4.6, 4.6, 3.6, 1.5), family = "sans")
+
+pt_cols <- ifelse(finalists$Gender_Clean == "Women",
+                  adjustcolor("darkorange2", alpha.f = 0.8),
+                  adjustcolor("chartreuse3", alpha.f = 0.8))
+
+# PANEL A: Standardized Residuals vs. Fitted Values
+plot(
+  fitted_vals, std_resids,
+  pch = 19, cex = 1.2, col = pt_cols,
+  ylim = c(min(std_resids, -2.6), max(std_resids, 2.6)),
+  xlab = "Fitted Final Score",
+  ylab = "Standardized Residuals",
+  main = "A. Residuals vs. Fitted Values",
+  cex.lab = 1.05, cex.main = 1.15, bty = "l"
+)
+grid(col = "gray88", lty = "dotted")
+
+# Reference lines at 0 and ±2 SD
+abline(h = 0, col = "#2B5C8F", lwd = 2, lty = 2)
+abline(h = c(-2, 2), col = "gray50", lwd = 1.2, lty = 3)
+
+legend(
+  "topleft",
+  legend = c("Men", "Women"),
+  pch = c(19, 19),
+  lty = c(NA, NA),
+  lwd = c(NA, NA),
+  col = c("chartreuse3", "darkorange2"),
+  bty = "n", cex = 0.85
+)
+
+# PANEL B: Normal Q-Q Plot of Standardized Residuals
+qqnorm(
+  std_resids,
+  pch = 19, cex = 1.2, col = pt_cols,
+  xlab = "Theoretical Quantiles",
+  ylab = "Sample Quantiles (Standardized Residuals)",
+  main = "B. Normal Q-Q Plot",
+  cex.lab = 1.05, cex.main = 1.15, bty = "l"
+)
+grid(col = "gray88", lty = "dotted")
+qqline(std_resids, col = "#2B5C8F", lwd = 2.2, lty = 2)
+
+# Reset layout
+par(mfrow = c(1, 1))
+```
+
+PERMUTATION TEST
+```{r}
+set.seed(2026)
+M <- 5000
+obs_beta <- unname(fixef(model_score)["Semi_Score"])
+events_idx <- split(seq_len(nrow(finalists)), finalists$Comp_Event)
+
+perm_betas <- numeric(M)
+conv_ok <- logical(M)
+
+for (m in seq_len(M)) {
+  perm_df <- finalists
+  # Shuffle Semi_Score among finalists WITHIN each unique final round
+  for (idx in events_idx) {
+    perm_df$Semi_Score[idx] <- sample(perm_df$Semi_Score[idx], length(idx), replace = FALSE)
+  }
+  
+  fit_m <- suppressMessages(lmer(
+    Final_Score ~ Semi_Score + Comp_Event + (1 | Athlete),
+    data = perm_df,
+    REML = FALSE,
+    control = lmerControl(optimizer = "nloptwrap", calc.derivs = FALSE)
+  ))
+  perm_betas[m] <- unname(fixef(fit_m)["Semi_Score"])
+  conv_ok[m] <- length(fit_m@optinfo$conv$lme4$messages) == 0
+}
+
+valid_betas <- perm_betas[conv_ok]
+p_val <- (1 + sum(valid_betas >= obs_beta)) / (length(valid_betas) + 1)
+
+cat(sprintf("Converged: %d / %d\nObserved Beta: %.4f\nNull Mean: %.4f (SD: %.4f)\nOne-sided Empirical p-value: %.5f\n",
+            sum(conv_ok), M, obs_beta, mean(valid_betas), sd(valid_betas), p_val))
+```
+VISUALIZATION
+```{r}
+null_mean <- mean(valid_betas)
+par(mar = c(4.6, 4.6, 3.8, 1.5), family = "sans")
+
+x_lim <- range(c(valid_betas, obs_beta + 0.08))
+hist_obj <- hist(valid_betas, breaks = 40, plot = FALSE)
+dens_obj <- density(valid_betas)
+y_max <- max(hist_obj$density, dens_obj$y) * 1.15
+
+hist(
+  valid_betas,
+  breaks = 40,
+  freq = FALSE,
+  xlim = x_lim,
+  ylim = c(0, y_max),
+  col = adjustcolor("#2B5C8F", alpha.f = 0.30),
+  border = "white",
+  xlab = expression(paste("Permuted Slope ", hat(beta)[1], " (Final Score per Semi-Final Point)")),
+  ylab = "Density",
+  main = sprintf("Within-Round Permutation Test (M = %d)", length(valid_betas)),
+  cex.lab = 1.05, cex.main = 1.15, bty = "l"
+)
+grid(col = "gray88", lty = "dotted")
+
+# Smooth null density curve
+lines(dens_obj, col = "#2B5C8F", lwd = 2.2)
+
+# Reference lines: Null Mean vs. Observed Beta
+# abline(v = null_mean, col = "gray35", lty = 2, lwd = 2)
+abline(v = obs_beta, col = "darkorange2", lty = 1, lwd = 3)
+
+# Direct labels on the plot
+# text(
+  # x = null_mean, y = y_max * 0.90,
+  # labels = sprintf("Null Mean\n= %.4f", null_mean),
+  # pos = 4, offset = 0.4, col = "gray25", cex = 0.88
+# )
+
+text(
+  x = obs_beta, y = y_max * 0.82,
+  labels = sprintf("Observed Beta = +%.4f\n(p = %.5f)", obs_beta, p_val),
+  pos = 2, offset = 0.45, col = "darkorange3", font = 2, cex = 0.92
+)
+```
+
+SCATTER PLOT OF SEMI-FINAL VS FINAL SCORES
+```{r}
+# 4. Plot simple scatter plot directly in R
+men <- finalists[finalists$Gender_Clean == "Men", ]
+women <- finalists[finalists$Gender_Clean == "Women", ]
+r2_val <- summary(lm(Final_Score ~ Semi_Score, data = finalists))$r.squared
+
+plot(
+  finalists$Semi_Score, finalists$Final_Score,
+  type = "n",
+  xlab = "Semi-Final Score",
+  ylab = "Final Score",
+  main = "Final Score vs. Semi-Final Score",
+  bty = "l"
+)
+grid(col = "gray88", lty = "dotted")
+
+# Scatter points (Men vs. Women)
+points(men$Semi_Score, men$Final_Score, pch = 19, cex = 1.25, col = adjustcolor("chartreuse3", 0.8))
+points(women$Semi_Score, women$Final_Score, pch = 19, cex = 1.25, col = adjustcolor("darkorange2", 0.8))
+
+# OLS Regression lines
+abline(lm(Final_Score ~ Semi_Score, data = men), col = "chartreuse3", lwd = 2)
+abline(lm(Final_Score ~ Semi_Score, data = women), col = "darkorange2", lwd = 2)
+abline(lm(Final_Score ~ Semi_Score, data = finalists), col = "gray25", lwd = 2.2, lty = 2)
+
+legend(
+  "topleft",
+  legend = c(
+    "Men (n = 48)",
+    "Women (n = 48)",
+    sprintf("Overall OLS (R^2 = %.3f)", r2_val)
+  ),
+  col = c("chartreuse3", "darkorange2", "gray25"),
+  pch = c(19, 19, NA),
+  lty = c(1, 1, 2),
+  lwd = 2.2,
+  bty = "n"
+)
+```
+
+SCATTER PLOT OF WITHIN-ATHLETE DEVIATION SCORES
+```{r}
+# 1. Remove round difficulty (Comp_Event) from Final_Score
+fe_all <- fixef(model_score)
+ev_eff <- sapply(as.character(finalists$Comp_Event), function(e) {
+  nm <- paste0("Comp_Event", e)
+  if (nm %in% names(fe_all)) fe_all[nm] else 0
+})
+finalists$Adj_Final <- finalists$Final_Score - ev_eff
+
+# 2. Center each athlete's Semi and Final score relative to their own personal baseline (ALL finalists)
+finalists$Semi_vs_Base  <- finalists$Semi_Score - ave(finalists$Semi_Score, finalists$Athlete)
+finalists$Final_vs_Base <- finalists$Adj_Final  - ave(finalists$Adj_Final,  finalists$Athlete)
+
+# 3. Plot Within-Athlete Deviation Scatter Plot (All 96 Finalists)
+pt_cols <- ifelse(finalists$Gender_Clean == "Women",
+                  adjustcolor("darkorange2", 0.8),
+                  adjustcolor("chartreuse3", 0.8))
+
+fit_within <- lm(Final_vs_Base ~ Semi_vs_Base, data = finalists)
+slope_w <- coef(fit_within)[2]
+pval_w  <- summary(fit_within)$coefficients[2, 4]
+
+plot(
+  finalists$Semi_vs_Base, finalists$Final_vs_Base,
+  pch = 19, cex = 1.25, col = pt_cols,
+  xlab = "Semi-Final Score Relative to Athlete's Baseline",
+  ylab = "Final Score Relative to Athlete's Baseline",
+  main = "Within-Athlete Performance (Semi-Final vs. Final)",
+  bty = "l"
+)
+grid(col = "gray88", lty = "dotted")
+abline(h = 0, v = 0, col = "gray65", lty = 3)
+abline(fit_within, col = "#2B5C8F", lwd = 2.5)
+
+legend(
+  "topleft",
+  legend = c(
+    "Men (n = 48)",
+    "Women (n = 48)",
+    sprintf("Within-Athlete Slope", slope_w, pval_w)
+  ),
+  pch = c(19, 19, NA),
+  lty = c(NA, NA, 1),
+  lwd = c(NA, NA, 2.5),
+  col = c("chartreuse3", "darkorange2", "#2B5C8F"),
+  bty = "n", cex = 0.88
+)
+```
